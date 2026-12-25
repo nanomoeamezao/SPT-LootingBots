@@ -4,6 +4,10 @@
 
 # SPT-LootingBots
 
+**Solo test build for SPT 5.0.0 and EFT 48982.** OpenAI Codex adapted [ozen-m’s SPT 5 branch](https://github.com/ozen-m/SPT-LootingBots/tree/1f293acb2ff923918fa95ec5026fce745ffcfcdc) and tested it together with [Questing Bots](https://github.com/nanomoeamezao/SPTQuestingBots/tree/spt5-48982), SAIN 4.5.1, BigBrain 2.0.0 and Waypoints 1.9.0. Fika and standalone play remain unverified.
+
+This port includes build fixes from Orthrus88 ([#5](https://github.com/ozen-m/SPT-LootingBots/pull/5)) and inventory, weapon and grenade fixes from gaogao-gao ([#6](https://github.com/ozen-m/SPT-LootingBots/pull/6), [#7](https://github.com/ozen-m/SPT-LootingBots/pull/7), [#8](https://github.com/ozen-m/SPT-LootingBots/pull/8)).
+
 This mod aims to add a bit more life to the bots by enhancing some of the base EFT looting behaviors, allowing bots to pick up loot in the current raid.
 
 ## Dependencies
@@ -12,13 +16,17 @@ This branch targets SPT 5.0.0 on EFT 1.3.5.1.48982. Install [BigBrain 2.0.0](htt
 
 ## Build for SPT 5.0
 
-Install the .NET 10 SDK. Set `SPT_ROOT` to the absolute path of a local SPT 5.0 installation with BigBrain 2.0.0 and Fika 3.0.0, then build from the repository root.
+Use PowerShell 7, the .NET 10 SDK and a local SPT 5.0.0 install with generated EFT 48982 interop assemblies and BigBrain 2.0.0.
 
 ```powershell
-dotnet build LootingBots.slnx -c Release "-p:SptGameDir=$env:SPT_ROOT"
+pwsh -NoProfile -File ./build.ps1 -GameDir 'path\to\SPT'
 ```
 
-If the two dependencies are stored elsewhere, pass the full DLL paths in `BigBrainPath` and `FikaCorePath`. The build uses Fika as a compile-time reference. Solo play requires only BigBrain at runtime.
+Set `-GameDir` to your SPT root. Use `-BigBrainPath` if the BigBrain DLL is elsewhere. Files ready to install go in `stage/`. The solo build includes no Fika reference.
+
+Close the game and server, back up your settings and copy both `BepInEx` and `SPT_Runtime` from `stage/` into the SPT root. The server mod disables discard limits for players as well as bots and changes insurance eligibility for restricted items.
+
+To compile the optional Fika integration separately, build the client project with the absolute SPT root in `SptGameDir` and the Fika 3.0.0 DLL in `FikaCorePath`. The client project copies its output to `Build/` by default. This build path has not been validated with Fika.
 
 ## Behavior
 
@@ -110,6 +118,9 @@ Set these options in `SPT_Runtime/user/mods/Skwizzy.LootingBots/Config/config.js
       "pmcSpawnWithLoot": true,
       "scavSpawnWithLoot": true
   }
+  ```
+
+The spawn switches act independently. The server mod also disables discard limits globally, including for players, so bots can drop restricted gear. Items with a discard limit remain uninsurable unless their template explicitly allows insurance.
 
 ## Conflicts
 
@@ -136,4 +147,4 @@ This mod will conflict with any server mod that sets the `globals.config.Discard
 
 ## Install instructions
 
-Extract the package into the SPT installation root. For a local build, copy the contents of `Build/` into that root. If the backend and game client are separate, use the corresponding package directory on each machine. For Fika headless raids, the client plugin and BigBrain need to be installed on the headless game client that runs the bots.
+Extract the package into the SPT installation root. To install a local solo build, copy the contents of `stage/` into that root. Back up existing Looting Bots settings before upgrading, then compare and restore them after installing the new files. If the backend and game client are separate, use the corresponding package directory on each machine. For Fika headless raids, the client plugin and BigBrain need to be installed on the headless game client that runs the bots.

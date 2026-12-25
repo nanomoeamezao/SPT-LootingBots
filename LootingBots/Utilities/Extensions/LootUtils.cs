@@ -241,12 +241,19 @@ public static class LootUtils
     /// </summary>
     public static Item GetRootItem(this InteractableObject interactableObject)
     {
-        return interactableObject switch
+        if (interactableObject == null)
         {
-            LootableContainer container => container.ItemOwner.RootItem,
-            LootItem lootItem => lootItem.Item,
-            _ => null,
-        };
+            return null;
+        }
+
+        var lootItem = interactableObject as LootItem ?? interactableObject.TryCast<LootItem>();
+        if (lootItem != null)
+        {
+            return lootItem.Item;
+        }
+
+        var container = interactableObject as LootableContainer ?? interactableObject.TryCast<LootableContainer>();
+        return container?.ItemOwner?.RootItem;
     }
 
     /// <summary>
@@ -262,13 +269,13 @@ public static class LootUtils
     /// </summary>
     public static string GetLootName(this InteractableObject interactableObject)
     {
-        return interactableObject switch
+        if (interactableObject == null)
         {
-            LootableContainer container => container.ItemOwner?.RootItem.LocalizedName(),
-            Corpse corpse => corpse.name,
-            LootItem lootItem => lootItem.ItemOwner?.RootItem.LocalizedName(),
-            _ => "-",
-        };
+            return "-";
+        }
+
+        var corpse = interactableObject as Corpse ?? interactableObject.TryCast<Corpse>();
+        return corpse != null ? corpse.name : interactableObject.GetRootItem()?.LocalizedName() ?? "-";
     }
 
     /// <summary>

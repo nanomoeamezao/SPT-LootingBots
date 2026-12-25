@@ -178,7 +178,7 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
     /// Moves an item to a specified item address
     /// </summary>
     /// <param name="location">If address is null, try to equip if a slot is available, or pickup if a grid is available</param>
-    public async Task<bool> MoveItemAsync(Item item, ItemAddress location, CancellationToken token = default)
+    public async Task<bool> MoveItemAsync(Item item, ItemAddress location, CancellationToken token = default, Item requiredOwnedItem = null)
     {
         token.ThrowIfCancellationRequested();
 
@@ -195,8 +195,9 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
 
         await SimulatePlayerDelayAsync(token: token);
 
-        // After the delay: the item can be loaded, merged or used up meanwhile
-        if (!IsItemReachable(item))
+        if (!IsItemReachable(item) ||
+            requiredOwnedItem is not null && (!IsOwnedByBot(requiredOwnedItem) || !IsOwnedByBot(item)) ||
+            location.Container.ParentItem is { } destination && !HasReachableOwner(destination) && !IsItemReachable(destination))
         {
             return false;
         }
@@ -243,7 +244,7 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
     {
         token.ThrowIfCancellationRequested();
 
-        if (item.CurrentAddress is null || item.Parent is OwnerItself)
+        if (item.CurrentAddress is null || item.Parent?.TryCast<OwnerItself>() is not null)
         {
             return false;
         }
@@ -255,7 +256,7 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
 
         await SimulatePlayerDelayAsync(token: token);
 
-        if (!IsItemReachable(item) || toSwap.CurrentAddress is null)
+        if (!IsItemReachable(item) || item.Parent?.TryCast<OwnerItself>() is not null || !IsOwnedByBot(toSwap))
         {
             return false;
         }
@@ -314,7 +315,7 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
 
         await SimulatePlayerDelayAsync(token: token);
 
-        if (!IsItemReachable(toMove) || toItem.CurrentAddress is null)
+        if (!IsItemReachable(toMove) || !IsOwnedByBot(toItem))
         {
             return Error.Skip;
         }
@@ -355,7 +356,9 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
     /// <summary>
     /// Throw an item.
     /// </summary>
-    public async Task<bool> ThrowItemAsync(Item toThrow, CancellationToken token = default)
+    public async Task<bool> ThrowItemAsync(
+        Item toThrow, CancellationToken token = default, Item requiredOwnedItem = null, EquipmentSlot? requiredEquippedSlot = null
+    )
     {
         token.ThrowIfCancellationRequested();
 
@@ -366,8 +369,9 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
 
         await SimulatePlayerDelayAsync(token: token);
 
-        // Items to throw are collected up front. An item used up or merged during the delay has no address, and ThrowItem throws on it
-        if (!IsItemReachable(toThrow))
+        if (!IsItemReachable(toThrow) ||
+            requiredOwnedItem is not null && (!IsOwnedByBot(requiredOwnedItem) || !IsOwnedByBot(toThrow)) ||
+            requiredEquippedSlot is { } slot && !IsEquipped(requiredOwnedItem, slot))
         {
             return false;
         }
@@ -396,11 +400,16 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
     /// Try to transfer an item to another item's grid or throw
     /// </summary>
     /// <param name="transferTo">The brain's ActiveLoot Root Item</param>
-    public Task<bool> TransferOrThrowItemAsync(Item toThrow, Item transferTo = null, CancellationToken token = default)
+    public Task<bool> TransferOrThrowItemAsync(Item toThrow, Item transferTo = null, CancellationToken token = default, Item requiredOwnedItem = null)
     {
-        if (transferTo is null)
+        if (!IsItemReachable(toThrow))
         {
-            return ThrowItemAsync(toThrow, token);
+            return Task.FromResult(false);
+        }
+
+        if (transferTo is null || !IsItemReachable(transferTo) || requiredOwnedItem is not null && IsOwnedByBot(transferTo))
+        {
+            return ThrowItemAsync(toThrow, token, requiredOwnedItem);
         }
 
         if (_log.DebugEnabled)
@@ -409,7 +418,9 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
         }
 
         var gridAddress = transferTo.FindGridToPickUpLootNonAlloc(toThrow);
-        return gridAddress is not null ? MoveItemAsync(toThrow, gridAddress, token) : ThrowItemAsync(toThrow, token);
+        return gridAddress is not null
+            ? MoveItemAsync(toThrow, gridAddress, token, requiredOwnedItem)
+            : ThrowItemAsync(toThrow, token, requiredOwnedItem);
     }
 
     /// <summary>
@@ -427,44 +438,54 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
             return true;
         }
 
-        if (toThrow.CurrentAddress is null)
+        if (!IsItemReachable(toKeep) || IsOwnedByBot(toKeep) || !IsOwnedByBot(toThrow))
         {
             return false;
         }
 
-        // Validate that we can move toKeep to a new address in toThrow's container before transferring/throwing toThrow
-        var container = toThrow.Parent.Container;
+        var originalAddress = toThrow.CurrentAddress;
+        var storage = _inventoryController.Inventory.Equipment.FindGridToPickUpLootNonAlloc(toThrow);
+        if (storage is null)
+        {
+            return false;
+        }
+
         var removeResult = ItemManipulator.Remove(toThrow, _inventoryController, false);
-
-        if (!container.TryFindLocationForItem(toKeep, out var address))
+        if (removeResult.Failed)
         {
-            removeResult.Value?.RollBack();
-
-            if (_log.DebugEnabled)
-            {
-                _log.LogDebug(
-                    $"Failed to replace {toThrow.LocalizedName()} with {toKeep.LocalizedName()}. Error: No valid location in {container} for {toKeep.LocalizedName()}"
-                );
-            }
             return false;
         }
 
-        // Check if we can move to the new address
-        var moveResult = ItemManipulator.Move(toKeep, address, _inventoryController, true);
-
-        // Rollback removal since we didn't simulate
-        removeResult.Value?.RollBack();
-
-        if (moveResult.Failed)
+        ItemAddress address;
+        try
         {
-            if (_log.DebugEnabled)
+            if (!originalAddress.Container.TryFindLocationForItem(toKeep, out address) ||
+                ItemManipulator.Move(toKeep, address, _inventoryController, true).Failed)
             {
-                _log.LogDebug($"Failed to replace {toThrow.LocalizedName()} with {toKeep.LocalizedName()}. Error: {moveResult.Error}");
+                return false;
             }
+        }
+        finally
+        {
+            removeResult.Value.RollBack();
+        }
+
+        if (!await MoveItemAsync(toThrow, storage, token, requiredOwnedItem: toThrow) ||
+            !await MoveItemAsync(toKeep, address, token) ||
+            !IsOwnedByBot(toKeep))
+        {
+            await RestoreStashedItemAsync(toThrow, originalAddress, token);
             return false;
         }
 
-        return await TransferOrThrowItemAsync(toThrow, transferTo, token) && await MoveItemAsync(toKeep, address, token);
+        try
+        {
+            await TransferOrThrowItemAsync(toThrow, transferTo, token, requiredOwnedItem: toKeep);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        return true;
     }
 
     /// <summary>
@@ -547,9 +568,8 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
     ///   2. The bot owns the item (e.g. for secondary to main weapon swaps)
     ///   3. The item is a <see cref="EFT.Interactive.LootItem"/> in the world, which everyone can access
     /// </summary>
-    private bool IsItemReachable(Item item)
+    internal bool IsItemReachable(Item item)
     {
-        // Not in any container anymore: loaded, merged or used up
         if (item.CurrentAddress is null)
         {
             if (_log.DebugEnabled)
@@ -560,15 +580,11 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
         }
 
         var itemOwner = item.Owner;
-        if (itemOwner == _rootItemOwner)
+        if (HasReachableOwner(item))
         {
             return true;
         }
-        if (ReferenceEquals(itemOwner, _inventoryController))
-        {
-            return true;
-        }
-        if (Singleton<GameWorld>.Instance.LootItems.ContainsKey(item.Id.GetHashCode())) // Key is LootItem.GetNetId()
+        if (item.Parent?.TryCast<OwnerItself>() is not null && Singleton<GameWorld>.Instance.LootItems.ContainsKey(item.Id.GetHashCode())) // Key is LootItem.GetNetId()
         {
             return true;
         }
@@ -580,8 +596,58 @@ public class LootingTransactionController(BotOwner owner, BotLog _log) : IDispos
         return false;
     }
 
+    private bool HasReachableOwner(Item item)
+    {
+        var pointer = item.Owner?.Pointer;
+        return pointer.HasValue && (pointer.Value == _inventoryController.Pointer || pointer == _rootItemOwner?.Pointer);
+    }
+
+    internal async Task<ItemAddress> StashEquippedItemAsync(Item item, CancellationToken token)
+    {
+        if (!IsOwnedByBot(item))
+        {
+            return null;
+        }
+
+        var original = item.CurrentAddress;
+        var storage = _inventoryController.Inventory.Equipment.FindGridToPickUpLootNonAlloc(item);
+        if (storage is null)
+        {
+            return null;
+        }
+
+        if (await MoveItemAsync(item, storage, token, requiredOwnedItem: item) &&
+            IsOwnedByBot(item) && !original.Equals(item.CurrentAddress))
+        {
+            return original;
+        }
+
+        await RestoreStashedItemAsync(item, original, token);
+        return null;
+    }
+
+    internal async Task RestoreStashedItemAsync(Item item, ItemAddress original, CancellationToken token)
+    {
+        if (!token.IsCancellationRequested && IsOwnedByBot(item) && !original.Equals(item.CurrentAddress))
+        {
+            await MoveItemAsync(item, original, token, requiredOwnedItem: item);
+        }
+    }
+
+    internal bool IsEquipped(Item item, EquipmentSlot slot)
+    {
+        return item is not null && IsOwnedByBot(item) &&
+            _inventoryController.Inventory.Equipment.GetSlot(slot).ContainedItem?.Id == item.Id;
+    }
+
+    internal bool IsOwnedByBot(Item item)
+    {
+        return item.CurrentAddress is not null && item.Owner?.Pointer == _inventoryController.Pointer;
+    }
+
     public void Dispose()
     {
+        _rootItemOwner = null;
         _networkTimeout.Dispose();
     }
 }

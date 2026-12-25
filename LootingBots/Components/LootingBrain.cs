@@ -57,7 +57,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
 
     public bool IsBrainEnabled
     {
-        get { return LootingEnabled && !_isDisabledForPerformance; }
+        get { return !IsDisposed && LootingEnabled && !_isDisabledForPerformance; }
     }
 
     public BotStats Stats
@@ -82,6 +82,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
 
     // Boolean showing when the looting coroutine is running
     public bool LootTaskRunning { get; private set; }
+    internal bool IsDisposed { get; private set; }
     public float DistanceToLoot = float.MaxValue;
 
     // Delay simulating the time it takes for the UI to open and start searching a container
@@ -118,6 +119,9 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
     private BotLog _log;
     private TimeoutController _lootingSource;
     private Action _exitPickupStateAction;
+    private readonly Dictionary<string, (LooseLootState State, float Until, int FreeSlots)> _deferredLooseLoot = [];
+
+    private readonly record struct LooseLootState(nint Owner, nint Address, int Count);
 
     public void Init(BotOwner botOwner)
     {
@@ -171,7 +175,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
     /// </summary>
     public void Update()
     {
-        if (_performanceTimer > Time.time)
+        if (IsDisposed || _performanceTimer > Time.time)
         {
             return;
         }
@@ -254,7 +258,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
         catch (OperationCanceledException)
         {
-            if (_log.WarningEnabled)
+            if (_lootingSource.IsTimeout && _log.WarningEnabled)
             {
                 _log.LogWarning("Timed out while cleaning up inventory");
             }
@@ -269,7 +273,10 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
         finally
         {
-            InventoryController.Init();
+            if (!IsDisposed)
+            {
+                InventoryController.Init();
+            }
             LootTaskRunning = false;
         }
     }
@@ -311,6 +318,11 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
     /// </summary>
     public void StopLooting()
     {
+        if (IsDisposed)
+        {
+            return;
+        }
+
         if (!_lootingSource.IsActive)
         {
             CleanupLoot(false);
@@ -321,8 +333,50 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
 
     public void OnDestroy()
     {
-        _lootingSource.Dispose();
-        InventoryController.Dispose();
+        Dispose();
+    }
+
+    internal void Dispose()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        IsDisposed = true;
+        if (BotOwner != null)
+        {
+            if (LootTaskRunning)
+            {
+                ResetLootingPose();
+                BotOwner.WeaponManager?.Grenades?.SetDirty();
+            }
+            ActiveLootCache.Cleanup(ActiveLootId, BotOwner);
+            ActiveBotCache.Remove(BotOwner);
+            External.RemoveInteropLog(BotOwner);
+        }
+        SetLoot(null, LootFinder.LootType.None, Vector3.zero, Vector3.zero, string.Empty);
+        _lootingSource?.Dispose();
+        _deferredLooseLoot.Clear();
+        InventoryController?.Dispose();
+        LootTaskRunning = false;
+    }
+
+    private void ResetLootingPose()
+    {
+        var player = BotOwner.GetPlayer;
+        if (ActiveLootType is LootFinder.LootType.Corpse or LootFinder.LootType.Container)
+        {
+            BotOwner.Steering._blockSteering = false;
+            if (player != null && player.gameObject.activeInHierarchy)
+            {
+                player.SetInventoryOpened(false);
+            }
+        }
+        else if (ActiveLootType is LootFinder.LootType.Item)
+        {
+            player.MovementContext._isInPatrol = false;
+        }
     }
 
     private readonly Stopwatch _lootTimer = new();
@@ -337,7 +391,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         try
         {
             // Initialize corpse inventory equipment
-            if (ActiveLoot.GetRootItem() is not InventoryEquipment corpseInventoryEquipment)
+            if (ActiveLoot.GetRootItem()?.TryCast<InventoryEquipment>() is not { } corpseInventoryEquipment)
             {
                 if (_log.WarningEnabled)
                 {
@@ -369,8 +423,6 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
         finally
         {
-            BotOwner.Steering._blockSteering = false;
-            BotOwner.GetPlayer.SetInventoryOpened(false);
             OnLootTaskEnd(isSuccessful);
 
             if (_log.InfoEnabled)
@@ -390,7 +442,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         var isSuccessful = false;
         try
         {
-            if (ActiveLoot is not LootableContainer container || container.ItemOwner?.RootItem is not { } item)
+            if (ActiveLoot?.TryCast<LootableContainer>() is not { } container || container.ItemOwner?.RootItem is not { } item)
             {
                 if (_log.WarningEnabled)
                 {
@@ -433,8 +485,6 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
         finally
         {
-            BotOwner.Steering._blockSteering = false;
-            BotOwner.GetPlayer.SetInventoryOpened(false);
             OnLootTaskEnd(isSuccessful);
 
             if (_log.InfoEnabled)
@@ -468,15 +518,20 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
             // This lets us play the pick-up animation.
             BotOwner.GetPlayer.MovementContext._isInPatrol = true;
 
+            var lootState = CaptureLooseLootState(item);
             _itemsToLoot.Clear();
             _itemsToLoot.Add(item);
             InventoryController.SetRootItemOwner(item.Owner);
 
-            isSuccessful = await InventoryController.TryAddItemsToBotAsync(_itemsToLoot, true, token);
+            isSuccessful = await InventoryController.TryAddItemsToBotAsync(_itemsToLoot, true, token, requireTransfer: true);
             if (isSuccessful)
             {
                 // Do pick up animation if we successfully looted the item
                 BotOwner.GetPlayer.CurrentManagedState.Pickup(true, _exitPickupStateAction);
+            }
+            else if (!token.IsCancellationRequested && !IsDisposed && lootState is { } original)
+            {
+                DeferUnchangedLooseLoot(item, original);
             }
         }
         catch (OperationCanceledException)
@@ -489,7 +544,6 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
         finally
         {
-            BotOwner.GetPlayer.MovementContext._isInPatrol = false;
             OnLootTaskEnd(isSuccessful);
 
             if (_log.InfoEnabled)
@@ -501,20 +555,60 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         }
     }
 
+    private static LooseLootState? CaptureLooseLootState(Item item) =>
+        item.CurrentAddress is { } address ? new LooseLootState(item.Owner?.Pointer ?? 0, address.Pointer, item.StackObjectsCount) : null;
+
+    private void DeferUnchangedLooseLoot(Item item, LooseLootState original)
+    {
+        if (CaptureLooseLootState(item) != original)
+        {
+            return;
+        }
+
+        string id = item.Id;
+        var cooldown = Mathf.Max(1f, Mathf.Max(LootingBots.NoLootCooldown.Value, LootingBots.LootScanInterval.Value));
+        _deferredLooseLoot[id] = (original, Time.time + cooldown, Stats.AvailableGridSpaces);
+        if (_log.DebugEnabled)
+        {
+            _log.LogDebug($"Deferring loose loot [{item.LocalizedName()}] for up to {cooldown}s after an unsuccessful attempt");
+        }
+    }
+
+    internal bool IsLooseLootDeferred(string id, Item item)
+    {
+        if (!_deferredLooseLoot.TryGetValue(id, out var retry))
+        {
+            return false;
+        }
+
+        if (Time.time < retry.Until && Stats.AvailableGridSpaces <= retry.FreeSlots && CaptureLooseLootState(item) == retry.State)
+        {
+            return true;
+        }
+
+        _deferredLooseLoot.Remove(id);
+        return false;
+    }
+
     public void OnLootTaskEnd(bool lootingSuccessful)
     {
         _lootTimer.Stop();
+        if (IsDisposed)
+        {
+            return;
+        }
+
         _lootingSource.ResetTimer();
+        InventoryController.SetRootItemOwner(null);
+        LootTaskRunning = false;
+        ResetLootingPose();
 
         // Only ignore if looting was successful.
         CleanupLoot(lootingSuccessful);
 
-        // The game keeps the grenade it picked for the bot until told to look again
         BotOwner.WeaponManager?.Grenades?.SetDirty();
         InventoryController.UpdateActiveWeapon();
-        InventoryController.SetRootItemOwner(null);
         BotOwner.AIData.CalcPower();
-        LootTaskRunning = false;
     }
 
     public void UpdateIsLootingEnabled()
@@ -572,7 +666,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         {
             IgnoreLoot(ActiveLootId);
         }
-        else if (ActiveLoot is Corpse corpse && BotOwner.GetPlayer != null && BotOwner.GetPlayer.TryGetComponent(out LootFinder lootFinder))
+        else if (ActiveLoot?.TryCast<Corpse>() is { } corpse && BotOwner.GetPlayer != null && BotOwner.GetPlayer.TryGetComponent(out LootFinder lootFinder))
         {
             lootFinder.EnqueuePriorityCorpse(corpse.PlayerProfileID);
         }
@@ -600,6 +694,11 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
 
     private void ExitPickupState()
     {
+        if (IsDisposed)
+        {
+            return;
+        }
+
         var player = BotOwner.GetPlayer;
         player.UpdateInteractionCast();
         if (player.CurrentState is PickUpState pickupState)

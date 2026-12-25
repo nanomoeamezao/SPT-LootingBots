@@ -17,42 +17,40 @@ public class RemoveLootingBrainPatch : ModulePatch
     [PatchPrefix]
     private static void PatchPrefix(BotOwner bot)
     {
-        if (bot.GetPlayer.TryGetComponent<LootingBrain>(out var lootingBrain))
-        {
-            Object.Destroy(lootingBrain);
-        }
-        else if (BotHasLootingLayer(bot))
-        {
-            LootingBots.LootLog.LogError($"Could not destroy LootingBrain for {bot.name}");
-        }
-
-        if (bot.GetPlayer.TryGetComponent<LootFinder>(out var lootFinder))
-        {
-            Object.Destroy(lootFinder);
-        }
-        else if (BotHasLootingLayer(bot))
-        {
-            LootingBots.LootLog.LogError($"Could not destroy LootFinder for {bot.name}");
-        }
-
-        if (LootingBots.LootLog.DebugEnabled)
-        {
-            LootingBots.LootLog.LogDebug($"Cleanup on LB components for {bot.name}");
-        }
-
-        ActiveBotCache.Remove(bot);
+        RemoveComponents(bot);
     }
 
-    private static bool BotHasLootingLayer(BotOwner botOwner)
+    internal static void RemoveComponents(BotOwner bot)
     {
-        foreach (var (_, layer) in botOwner.Brain.BaseBrain._layers)
+        var player = bot.GetPlayer;
+        if (player == null)
         {
-            if (layer.Name() == "Looting")
-            {
-                return true;
-            }
+            return;
         }
 
-        return false;
+        if (player.TryGetComponent<LootFinder>(out var lootFinder))
+        {
+            lootFinder.Dispose();
+            Object.Destroy(lootFinder);
+        }
+        if (player.TryGetComponent<LootingBrain>(out var lootingBrain))
+        {
+            lootingBrain.Dispose();
+            Object.Destroy(lootingBrain);
+        }
+    }
+}
+
+public class RemoveLootingBrainOnDisposePatch : ModulePatch
+{
+    protected override MethodBase GetTargetMethod()
+    {
+        return typeof(BotOwner).GetMethod(nameof(BotOwner.Dispose), [typeof(bool)]);
+    }
+
+    [PatchPrefix]
+    private static void PatchPrefix(BotOwner __instance)
+    {
+        RemoveLootingBrainPatch.RemoveComponents(__instance);
     }
 }

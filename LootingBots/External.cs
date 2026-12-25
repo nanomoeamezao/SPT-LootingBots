@@ -25,7 +25,7 @@ public static class External
                 {
                     log.LogWarning("Cannot force a loot scan, bot is not allowed to loot corpses, or containers, or loose items");
                 }
-                return true;
+                return false;
             }
 
             if (log.DebugEnabled)
@@ -54,9 +54,11 @@ public static class External
                 log.LogDebug($"Preventing a bot from looting for the next {duration} seconds");
             }
 
-            if (lootingBrain.IsBrainEnabled)
+            lootFinder.StopFindingLoot();
+            lootFinder.OverrideNextScanTime(duration);
+            lootingBrain.ForceBrainEnabled = false;
+            if (lootingBrain.HasActiveLootable)
             {
-                lootFinder.OverrideNextScanTime(duration);
                 lootingBrain.StopLooting();
             }
 
@@ -121,12 +123,17 @@ public static class External
 
     private static bool GetLootingBrain(BotOwner bot, out LootingBrain lootingBrain)
     {
-        return bot.GetPlayer.TryGetComponent(out lootingBrain);
+        return bot.GetPlayer.TryGetComponent(out lootingBrain) && !lootingBrain.IsDisposed;
     }
 
     private static bool GetLootFinder(BotOwner bot, out LootFinder lootFinder)
     {
         return bot.GetPlayer.TryGetComponent(out lootFinder);
+    }
+
+    internal static void RemoveInteropLog(BotOwner bot)
+    {
+        _interopLogs.Remove(bot);
     }
 
     private static BotLog GetOrCreateInteropLog(BotOwner bot)

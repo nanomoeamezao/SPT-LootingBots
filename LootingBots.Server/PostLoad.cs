@@ -70,18 +70,20 @@ public class PostLoad(
         foreach (var botType in botTypes)
         {
             logger.Info($"[LootingBots] Removing loot from {botType}");
-            var backpackWeights = botTable.Types[botType].BotGeneration.Items.BackpackLoot.Weights;
-            var vestWeights = botTable.Types[botType].BotGeneration.Items.VestLoot.Weights;
-            var pocketLootWeights = botTable.Types[botType].BotGeneration.Items.PocketLoot.Weights;
-
-            ClearWeights(backpackWeights);
-            ClearWeights(vestWeights);
-            ClearWeights(pocketLootWeights);
+            var items = botTable.Types.GetValueOrDefault(botType)?.BotGeneration.Items;
+            ClearWeights(items?.BackpackLoot?.Weights);
+            ClearWeights(items?.VestLoot?.Weights);
+            ClearWeights(items?.PocketLoot?.Weights);
         }
     }
 
-    private static void ClearWeights(Dictionary<double, double> weights)
+    private static void ClearWeights(Dictionary<double, double>? weights)
     {
+        if (weights is null)
+        {
+            return;
+        }
+
         foreach (var key in weights.Keys)
         {
             weights[key] = 0;

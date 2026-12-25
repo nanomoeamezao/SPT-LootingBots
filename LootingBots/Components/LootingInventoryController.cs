@@ -1,4 +1,3 @@
-using System.Buffers;
 using Comfort.Common;
 using Diz.LanguageExtensions;
 using EFT;
@@ -366,16 +365,19 @@ public class LootingInventoryController : IDisposable
     /// If bots are looting something that is equippable, and they have nothing equipped in that slot, they will always equip it.
     /// If the bot decides not to equip the item then it will attempt to put in an available container slot.
     /// </summary>
-    public async Task<bool> TryAddItemsToBotAsync<TItem>(List<TItem> items, bool tryToEquip = true, CancellationToken token = default)
+    public async Task<bool> TryAddItemsToBotAsync<TItem>(
+        List<TItem> items, bool tryToEquip = true, CancellationToken token = default, bool requireTransfer = false
+    )
         where TItem : Item
     {
         using var pooledList = LootingActionPool.Get(out var lootingActions);
+        bool merged = false;
 
         foreach (var item in items)
         {
             token.ThrowIfCancellationRequested();
 
-            if (ReferenceEquals(item.Owner, _botInventoryController))
+            if (_transactionController.IsOwnedByBot(item))
             {
                 if (_log.DebugEnabled)
                 {
@@ -384,8 +386,7 @@ public class LootingInventoryController : IDisposable
                 continue;
             }
 
-            // The items were listed up front, this one can be gone by now
-            if (item.CurrentAddress is null)
+            if (!_transactionController.IsItemReachable(item))
             {
                 continue;
             }
@@ -393,7 +394,7 @@ public class LootingInventoryController : IDisposable
             if (LootingBots.UseSearchTime.Value)
             {
                 await SimulateSearchTimeAsync(item, token);
-                if (item.CurrentAddress is null)
+                if (!_transactionController.IsItemReachable(item) || _transactionController.IsOwnedByBot(item))
                 {
                     continue;
                 }
@@ -445,7 +446,7 @@ public class LootingInventoryController : IDisposable
 
                 // Do post-equip actions
                 // We looted a weapon, calculate gear value
-                if (item is Weapon weapon)
+                if (item is Weapon weapon && _transactionController.IsOwnedByBot(weapon))
                 {
                     _transactionController.AddExtraAmmo(weapon);
                     CalculateGearValue();
@@ -471,11 +472,17 @@ public class LootingInventoryController : IDisposable
                 var mergeResult = await _transactionController.TryMergeItemAsync(item, token);
                 if (mergeResult.Succeeded)
                 {
+                    merged = true;
                     // Divide the item price with the item's original stack count then multiply with the merged count
                     var mergedCount = mergeResult.Value._transferResult.Count;
                     Stats.AddNetValue(
                         (CurrentItemPrice / (mergeResult.Value._transferResult.Item.StackObjectsCount + mergedCount)) * mergedCount
                     );
+                    continue;
+                }
+
+                if (!_transactionController.IsItemReachable(item))
+                {
                     continue;
                 }
 
@@ -520,8 +527,17 @@ public class LootingInventoryController : IDisposable
                 {
                     var replaced = source[index];
                     source.Replace(index, loot);
-                    Stats.AddNetValue(CurrentItemPrice - replaced.Value);
-                    Stats.AvailableGridSpaces -= itemSize - replaced.Size;
+                    bool retained = _transactionController.IsOwnedByBot(replaced.Item);
+                    Stats.AddNetValue(retained ? CurrentItemPrice : CurrentItemPrice - replaced.Value);
+                    if (retained)
+                    {
+                        Stats.Gear.TryAddContainedItem(replaced.Item, replaced.Size, replaced.Value);
+                        UpdateGridStats();
+                    }
+                    else
+                    {
+                        Stats.AvailableGridSpaces -= itemSize - replaced.Size;
+                    }
 
                     if (_log.DebugEnabled)
                     {
@@ -556,7 +572,7 @@ public class LootingInventoryController : IDisposable
             }
         }
 
-        return true;
+        return !requireTransfer || merged || items.Exists(item => _transactionController.IsOwnedByBot(item));
     }
 
     /// <summary>
@@ -583,7 +599,7 @@ public class LootingInventoryController : IDisposable
     /// </summary>
     public void UpdateActiveWeapon()
     {
-        if (_botOwner == null)
+        if (_lootingBrain.IsDisposed || _botOwner == null)
         {
             return;
         }
@@ -604,10 +620,6 @@ public class LootingInventoryController : IDisposable
         weaponSelector.SetSlotItem(_onWeaponTakenCallback, true);
     }
 
-    /// <summary>
-    /// The game creates the weapon info of a slot once and does not replace it when the weapon changes.
-    /// Create a new one for every slot that holds another weapon now, else the bot keeps reloading for the old one.
-    /// </summary>
     private void UpdateWeaponInfo()
     {
         var weaponManager = _botOwner.WeaponManager;
@@ -838,7 +850,7 @@ public class LootingInventoryController : IDisposable
     {
         GetMagsAmmoInWorld(weapon, usableMagazines);
 
-        if (lootContainer is InventoryEquipment equipment)
+        if (lootContainer?.TryCast<InventoryEquipment>() is { } equipment)
         {
             equipment.GetAllGridItemsInStorageSlotsNonAlloc(usableMagazines, IsUsableItemForWeapon, weapon);
 
@@ -865,48 +877,45 @@ public class LootingInventoryController : IDisposable
     /// <param name="usableForWeapon">Pre-allocated list for found usable mags and ammo.</param>
     public void GetMagsAmmoInWorld(Weapon weapon, List<Item> usableForWeapon)
     {
-        var colliders = ArrayPool<Collider>.Shared.Rent(1024);
-        var seen = HashSetPool<Item>.Get();
-        try
+        using var colliderLease = LootColliderPool.Get(out var colliders);
+        using var seenLease = HashSetPool<nint>.Get(out var seen);
+        // Get all loot items in a 4m radius
+        var hits = Physics.OverlapSphereNonAlloc(
+            _botOwner.Position,
+            4f,
+            colliders,
+            LootUtils.LootItemMask,
+            QueryTriggerInteraction.Ignore
+        );
+        if (hits == 0)
         {
-            // Get all loot items in a 4m radius
-            var hits = Physics.OverlapSphereNonAlloc(
-                _botOwner.Position,
-                4f,
-                colliders,
-                LootUtils.LootItemMask,
-                QueryTriggerInteraction.Ignore
-            );
-            if (hits == 0)
-            {
-                return;
-            }
-
-            for (var i = 0; i < hits; i++)
-            {
-                var collider = colliders[i];
-                var lootItem = collider.gameObject.GetComponentInParent<LootItem>();
-                if (lootItem == null)
-                {
-                    continue;
-                }
-
-                var item = lootItem.Item;
-                if (item is null || !seen.Add(item))
-                {
-                    continue;
-                }
-
-                if (IsUsableItemForWeapon(item, weapon))
-                {
-                    usableForWeapon.Add(item);
-                }
-            }
+            return;
         }
-        finally
+
+        for (var i = 0; i < hits; i++)
         {
-            ArrayPool<Collider>.Shared.Return(colliders, true);
-            HashSetPool<Item>.Release(seen);
+            var collider = colliders[i];
+            if (collider == null)
+            {
+                continue;
+            }
+
+            var lootItem = collider.GetComponentInParent<LootItem>();
+            if (lootItem == null)
+            {
+                continue;
+            }
+
+            var item = lootItem.Item;
+            if (item is null || !seen.Add(item.Pointer))
+            {
+                continue;
+            }
+
+            if (IsUsableItemForWeapon(item, weapon))
+            {
+                usableForWeapon.Add(item);
+            }
         }
     }
 
@@ -1796,8 +1805,6 @@ public class LootingInventoryController : IDisposable
         if (ShouldSwapGear(equippedItem, lootItem))
         {
             // If we have a chest armor equipped and the tac vest we are looting is armored,
-            // check if the armored rig is higher armor class than the chest,
-            // then make sure to drop the chest and pick up the armored rig
             var chest = _botInventoryController.Inventory.Equipment.GetSlot(EquipmentSlot.ArmorVest).ContainedItem;
             if (chest is not null && EquipmentTypeUtils.IsArmoredRig(lootItem))
             {
@@ -1806,12 +1813,11 @@ public class LootingInventoryController : IDisposable
                     if (_log.DebugEnabled)
                     {
                         _log.LogDebug(
-                            $"Trying to drop chest armor [{chest.LocalizedName()}] then loot armored rig [{lootItem.LocalizedName()}]"
+                            $"Trying to replace chest armor [{chest.LocalizedName()}] with armored rig [{lootItem.LocalizedName()}]"
                         );
                     }
 
-                    lootingActions.Add(LootingThrowAction.Rent(chest, -_itemAppraiser.GetItemPrice(chest, _log)));
-                    GetSwapAction(lootItem, equippedItem, lootingActions, true);
+                    GetSwapAction(lootItem, equippedItem, lootingActions, true, armorToStash: chest);
                     lootingActions.Add(LootingLootAction.Rent(equippedItem, this));
                     lootingActions.Add(LootingLootAction.Rent(chest, this));
                 }
@@ -1830,7 +1836,7 @@ public class LootingInventoryController : IDisposable
             }
         }
         else if (
-            EquipmentTypeUtils.IsArmoredRig(equippedItem) && _lootingBrain.ActiveLoot.GetRootItem() is InventoryEquipment corpseEquipment
+            EquipmentTypeUtils.IsArmoredRig(equippedItem) && _lootingBrain.ActiveLoot.GetRootItem()?.TryCast<InventoryEquipment>() is { } corpseEquipment
         )
         {
             // At this point, the bot has an equipped armored rig so it won't be swapping for a normal rig,
@@ -1838,7 +1844,6 @@ public class LootingInventoryController : IDisposable
             //   1. Corpse armor is better armor,
             //   2. OR same armor but corpse rig has larger container than equipped rig,
             //   3. OR same armor and same sized container but more valuable.
-            // Drop the current armored rig then loot the armor and tac vest.
             // Same with ShouldSwapGear, but chest armor is compared with the armored rig, and size and price is compared with the vest(lootItem).
             var corpseChestArmor = corpseEquipment.GetSlot(EquipmentSlot.ArmorVest).ContainedItem;
             if (corpseChestArmor is null || !AllowedToEquip(corpseChestArmor))
@@ -1874,10 +1879,7 @@ public class LootingInventoryController : IDisposable
                 );
             }
 
-            // Throw the corpse's chest armor so we can swap the vests
-            lootingActions.Add(LootingThrowAction.Rent(corpseChestArmor, 0f, false));
-            GetSwapAction(lootItem, equippedItem, lootingActions, true);
-            lootingActions.Add(LootingMoveAction.Rent(corpseChestArmor, null, _itemAppraiser.GetItemPrice(corpseChestArmor, _log)));
+            GetSwapAction(lootItem, equippedItem, lootingActions, true, armorToEquip: corpseChestArmor);
             lootingActions.Add(LootingLootAction.Rent(equippedItem, this));
         }
     }
@@ -1885,7 +1887,10 @@ public class LootingInventoryController : IDisposable
     /// <summary>
     /// Generates a SwapAction to be executed by the transaction controller.
     /// </summary>
-    public void GetSwapAction(Item lootItem, Item equippedItem, List<LootingAction> lootingActions, bool transferItems)
+    public void GetSwapAction(
+        Item lootItem, Item equippedItem, List<LootingAction> lootingActions, bool transferItems,
+        Item armorToStash = null, Item armorToEquip = null
+    )
     {
         var toEquipValue = CurrentItemPrice;
         var toSwapValue = _itemAppraiser.GetItemPrice(equippedItem, _log);
@@ -1901,7 +1906,7 @@ public class LootingInventoryController : IDisposable
         toEquipValue += lootItem.GetAllGridContainedItemsValue(_log);
         toSwapValue += equippedItem.GetAllGridContainedItemsValue(_log);
 
-        lootingActions.Add(LootingSwapAction.Rent(lootItem, equippedItem, toEquipValue - toSwapValue, transferItems));
+        lootingActions.Add(LootingSwapAction.Rent(lootItem, equippedItem, toEquipValue - toSwapValue, transferItems, armorToStash, armorToEquip));
     }
 
     public void IgnoreLoot(string id)
@@ -1928,6 +1933,11 @@ public class LootingInventoryController : IDisposable
     /// </summary>
     private void OnWeaponTaken(Result<IHandsController> hands)
     {
+        if (_lootingBrain.IsDisposed)
+        {
+            return;
+        }
+
         var weaponSelector = _botOwner.WeaponManager.Selector;
         weaponSelector.IsChanging = false;
         var allFine = false;

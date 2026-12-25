@@ -1,5 +1,6 @@
 ﻿using EFT.InventoryLogic;
 using LootingBots.Components;
+using LootingBots.Utilities.Extensions;
 using LootingBots.Utilities.Pool;
 
 namespace LootingBots.Actions;
@@ -12,7 +13,10 @@ public class LootingSwapAction : LootingAction
 {
     private static readonly Utilities.Pool.ObjectPool<LootingSwapAction> _pool = new(() => new LootingSwapAction(), a => a.Reset());
 
-    public static LootingSwapAction Rent(Item item, Item toSwap, float netWorthDelta = 0f, bool transferItems = false)
+    public static LootingSwapAction Rent(
+        Item item, Item toSwap, float netWorthDelta = 0f, bool transferItems = false,
+        Item armorToStash = null, Item armorToEquip = null
+    )
     {
         var swapAction = _pool.Get();
         swapAction.Item = item;
@@ -33,32 +37,130 @@ public class LootingSwapAction : LootingAction
     /// </summary>
     public bool TransferItems { get; set; }
 
+    private Item _armorToStash;
+    private Item _armorToEquip;
+
     public override async Task<bool> ExecuteAsync(LootingTransactionController controller, CancellationToken token = default)
     {
-        if (await controller.SwapItemsAsync(Item, ToSwap, token))
+        if (_armorToEquip is not null)
         {
-            return true;
+            return await EquipChestAndRigAsync(controller, token);
         }
+        if (_armorToStash is not null)
+        {
+            return await EquipArmoredRigAsync(controller, token);
+        }
+        return await ReplaceGearAsync(controller, token);
+    }
 
-        // Swap failed, try throwing first then equipping after.
-        // Check if item can be equipped to ToSwap's address,
-        // then rollback since we're not simulating
-        var toSwapAddress = ToSwap.CurrentAddress;
-        var inventoryController = ToSwap.Owner as InventoryController;
-        var removeResult = ItemManipulator.Remove(ToSwap, inventoryController, false);
-        var moveResult = ItemManipulator.Move(Item, toSwapAddress, inventoryController, false);
-
-        moveResult.Value?.RollBack();
-        removeResult.Value?.RollBack();
-
-        if (moveResult.Failed)
+    private async Task<bool> ReplaceGearAsync(LootingTransactionController controller, CancellationToken token)
+    {
+        bool incomingWasOwned = controller.IsOwnedByBot(Item);
+        if (!await controller.ReplaceItemAsync(Item, ToSwap, token: token))
         {
             return false;
         }
 
-        // If throw-equip simulation was successful, run it
-        return await controller.ThrowItemAsync(ToSwap, token) && await controller.TryEquipItemAsync(Item, token);
+        if (!incomingWasOwned && controller.IsOwnedByBot(ToSwap))
+        {
+            NetWorthDelta += GetValue(ToSwap);
+            TransferItems = false;
+        }
+        return true;
     }
+
+    private async Task<bool> EquipArmoredRigAsync(LootingTransactionController controller, CancellationToken token)
+    {
+        var original = await controller.StashEquippedItemAsync(_armorToStash, token);
+        if (original is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!await ReplaceGearAsync(controller, token) || !controller.IsEquipped(Item, EquipmentSlot.TacticalVest))
+            {
+                return false;
+            }
+
+            var chestValue = GetValue(_armorToStash);
+            if (await DiscardArmorAsync(controller, _armorToStash, Item, EquipmentSlot.TacticalVest, token))
+            {
+                NetWorthDelta -= chestValue;
+            }
+            return controller.IsEquipped(Item, EquipmentSlot.TacticalVest);
+        }
+        finally
+        {
+            if (!controller.IsEquipped(Item, EquipmentSlot.TacticalVest))
+            {
+                await controller.RestoreStashedItemAsync(_armorToStash, original, token);
+            }
+        }
+    }
+
+    private async Task<bool> EquipChestAndRigAsync(LootingTransactionController controller, CancellationToken token)
+    {
+        var original = await controller.StashEquippedItemAsync(ToSwap, token);
+        if (original is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            await controller.TryEquipItemAsync(_armorToEquip, token);
+            if (!controller.IsEquipped(_armorToEquip, EquipmentSlot.ArmorVest))
+            {
+                return false;
+            }
+
+            NetWorthDelta = GetValue(_armorToEquip);
+            await controller.TryEquipItemAsync(Item, token);
+            if (!controller.IsEquipped(Item, EquipmentSlot.TacticalVest))
+            {
+                TransferItems = false;
+                return true;
+            }
+
+            NetWorthDelta += GetValue(Item);
+            var rigValue = GetValue(ToSwap);
+            if (await DiscardArmorAsync(controller, ToSwap, _armorToEquip, EquipmentSlot.ArmorVest, token))
+            {
+                NetWorthDelta -= rigValue;
+            }
+            else
+            {
+                TransferItems = false;
+            }
+            return controller.IsEquipped(_armorToEquip, EquipmentSlot.ArmorVest);
+        }
+        finally
+        {
+            if (!controller.IsEquipped(_armorToEquip, EquipmentSlot.ArmorVest))
+            {
+                await controller.RestoreStashedItemAsync(ToSwap, original, token);
+            }
+        }
+    }
+
+    private static async Task<bool> DiscardArmorAsync(
+        LootingTransactionController controller, Item oldArmor, Item replacement, EquipmentSlot slot, CancellationToken token
+    )
+    {
+        try
+        {
+            return await controller.ThrowItemAsync(oldArmor, token, requiredOwnedItem: replacement, requiredEquippedSlot: slot);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private static float GetValue(Item item) =>
+        LootingBots.ItemAppraiser.GetItemPrice(item, null) + item.GetAllGridContainedItemsValue(null);
 
     public override async Task PostActionsAsync(LootingInventoryController invController, CancellationToken token = default)
     {
@@ -115,5 +217,7 @@ public class LootingSwapAction : LootingAction
         base.Reset();
         ToSwap = null;
         TransferItems = false;
+        _armorToStash = null;
+        _armorToEquip = null;
     }
 }

@@ -14,36 +14,43 @@
     <Authors>Skwizzy</Authors>
     <AssemblyName>$(Authors).$(RootNamespace)</AssemblyName>
     <RepositoryUrl>https://github.com/ozen-m/SPT-LootingBots</RepositoryUrl>
-    <ReleaseOutputDir>..\Build\BepInEx\plugins\$(AssemblyName)\</ReleaseOutputDir>
+    <ReleaseOutputDir Condition="'$(ReleaseOutputDir)' == ''">..\Build\BepInEx\plugins\$(AssemblyName)\</ReleaseOutputDir>
 
     <BigBrainPath Condition="'$(BigBrainPath)' == '' and '$(SptGameDir)' != ''">$(SptGameDir)/BepInEx/plugins/DrakiaXYZ-BigBrain.dll</BigBrainPath>
-    <FikaCorePath Condition="'$(FikaCorePath)' == '' and '$(SptGameDir)' != ''">$(SptGameDir)/BepInEx/plugins/Fika/Fika.Core.dll</FikaCorePath>
+    <DefineConstants Condition="'$(FikaCorePath)' != ''">$(DefineConstants);FIKA</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Unity.Analyzers" Version="1.*" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="11.*" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.VisualStudio.Threading.Analyzers" Version="18.*" PrivateAssets="all" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.*" IncludeAssets="compile" PrivateAssets="all" />
-    <PackageReference Include="EscapeFromTushonka.GameLibs" Version="1.3.5.1-*" PrivateAssets="all" />
-    <PackageReference Include="SPTushonka.Modules" Version="5.0.0" IncludeAssets="compile" PrivateAssets="all" />
-
+    <LoaderAssembly Include="BepInEx.Core;BepInEx.Unity.IL2CPP;0Harmony;Il2CppInterop.Runtime;SemanticVersioning" />
+    <GameAssembly Include="Assembly-CSharp;Assembly-CSharp-firstpass;BitPacking;Comfort;Comfort.Unity;CommonExtensions;Diz.Binding;Il2Cppmscorlib;Il2CppSystem;ItemComponent.Types;NetworkPackets;PlayerEnums;Sirenix.Serialization;Utils;UnityEngine.AIModule;UnityEngine.AnimationModule;UnityEngine.CoreModule;UnityEngine.PhysicsModule" />
+    <SptAssembly Include="SPTushonka.Common;SPTushonka.Reflection" />
+    <Reference Include="@(LoaderAssembly)">
+      <HintPath>$(SptGameDir)/BepInEx/core/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="@(GameAssembly)">
+      <HintPath>$(SptGameDir)/BepInEx/interop/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="@(SptAssembly)">
+      <HintPath>$(SptGameDir)/BepInEx/plugins/sptushonka/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="DrakiaXYZ-BigBrain">
       <HintPath>$(BigBrainPath)</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Fika.Core">
+    <Reference Include="Fika.Core" Condition="'$(FikaCorePath)' != ''">
       <HintPath>$(FikaCorePath)</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
 
-  <Target Name="ValidateSptPluginReferences" BeforeTargets="ResolveAssemblyReferences">
-    <Error Condition="!Exists('$(BigBrainPath)')" Text="Set SptGameDir to an SPT 5 install with BigBrain 2.0.0, or set BigBrainPath to its DLL." />
-    <Error Condition="!Exists('$(FikaCorePath)')" Text="Set SptGameDir to an SPT 5 install with Fika 3.0.0, or set FikaCorePath to its DLL." />
+  <Target Name="ValidateSptPluginReferences" BeforeTargets="PrepareForBuild">
+    <ItemGroup>
+      <MissingReference Include="@(Reference)" Condition="!Exists('%(Reference.HintPath)')" />
+    </ItemGroup>
+    <Error Condition="'@(MissingReference)' != ''" Text="Missing SPT 5 client references: @(MissingReference->'%(HintPath)', ', ')" />
   </Target>
 
   <!-- Build script for release build-->

@@ -18,7 +18,7 @@ public static class LocationUtils
     /// </summary>
     public static GridItemAddress FindGridToPickUpLootNonAlloc(this Item transferTo, Item loot)
     {
-        if (transferTo.Owner is not ItemController controller)
+        if (transferTo.Owner?.TryCast<ItemController>() is not { } controller)
         {
             return null;
         }

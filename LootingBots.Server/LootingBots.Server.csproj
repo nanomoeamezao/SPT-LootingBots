@@ -16,16 +16,23 @@
     <Authors>Skwizzy</Authors>
     <AssemblyName>$(Authors).$(RootNamespace)</AssemblyName>
     <RepositoryUrl>https://github.com/ozen-m/SPT-LootingBots</RepositoryUrl>
-    <ReleaseOutputDir>..\Build\SPT_Runtime\user\mods\$(AssemblyName)\</ReleaseOutputDir>
+    <ReleaseOutputDir Condition="'$(ReleaseOutputDir)' == ''">..\Build\SPT_Runtime\user\mods\$(AssemblyName)\</ReleaseOutputDir>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SPTushonka.Common" Version="5.0.0" />
-    <PackageReference Include="SPTushonka.DI" Version="5.0.0" />
-    <PackageReference Include="SPTushonka.Reflection" Version="5.0.0" />
-    <PackageReference Include="SPTushonka.Server.Core" Version="5.0.0" />
-    <PackageReference Include="SPTushonka.Server.Web" Version="5.0.0" />
+    <SptAssembly Include="SPTarkov.Common;SPTarkov.DI;SPTarkov.Server.Core;SemanticVersioning" />
+    <Reference Include="@(SptAssembly)">
+      <HintPath>$(SptServerRuntime)/%(Identity).dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
+  <Target Name="ValidateSptServerReferences" BeforeTargets="PrepareForBuild">
+    <ItemGroup>
+      <MissingReference Include="@(Reference)" Condition="!Exists('%(Reference.HintPath)')" />
+    </ItemGroup>
+    <Error Condition="'@(MissingReference)' != ''" Text="Missing SPT 5 server references: @(MissingReference->'%(HintPath)', ', ')" />
+  </Target>
 
   <ItemGroup>
     <None Update="Config\config.json">
@@ -43,12 +50,13 @@
   <Target Name="CopyBuildOutput" AfterTargets="CleanUnwantedFiles">
     <MakeDir Directories="$(ReleaseOutputDir)" />
     <ItemGroup>
-      <RemainingFiles Include="$(OutputPath)**\*" />
+      <RemainingFiles Include="$(OutputPath)$(TargetFileName);$(OutputPath)$(TargetName).pdb" />
       <RemainingFiles Include="..\LICENSE" />
     </ItemGroup>
     <Copy
       SourceFiles="@(RemainingFiles)"
       DestinationFiles="@(RemainingFiles-&gt;'$(ReleaseOutputDir)%(RecursiveDir)%(Filename)%(Extension)')"
     />
+    <Copy SourceFiles="$(OutputPath)Config\config.json" DestinationFolder="$(ReleaseOutputDir)Config" />
   </Target>
 </Project>

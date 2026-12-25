@@ -1,3 +1,4 @@
+using System.Buffers;
 using Comfort.Common;
 using EFT;
 using EFT.Ballistics;
@@ -98,19 +99,52 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
     public void BeginSearch(int ticket)
     {
-        StopFindingLoot();
-        if (_lootFinderCts.IsCancellationRequested)
-        {
-            _lootFinderCts.Dispose();
-            _lootFinderCts = new CancellationTokenSource();
-        }
+        _lootTask = ScanAsync(ticket);
+    }
 
-        if (!FindPrioritizedLoot(ticket))
+    private async Task ScanAsync(int ticket)
+    {
+        try
         {
-            _lootTask = FindLootAsync(ticket, _lootFinderCts.Token);
-        }
+            if (_disposed || _botOwner == null)
+            {
+                return;
+            }
 
-        SetLockUntilNextScan(false);
+            StopFindingLoot();
+            if (_lootFinderCts.IsCancellationRequested)
+            {
+                _lootFinderCts.Dispose();
+                _lootFinderCts = new CancellationTokenSource();
+            }
+
+            SetLockUntilNextScan(false);
+            if (!FindPrioritizedLoot())
+            {
+                await FindLootAsync(_lootFinderCts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_log.DebugEnabled)
+            {
+                _log.LogDebug("Loot scan interrupted");
+            }
+        }
+        catch (Exception e)
+        {
+            ResetScanTimer();
+            if (_log.ErrorEnabled)
+            {
+                _log.LogError("Exception while trying to scan for loot:");
+                _log.LogError(e.ToString());
+            }
+        }
+        finally
+        {
+            ScanScheduler.Return(ticket);
+            _lootingBrain.ForceBrainEnabled = false;
+        }
     }
 
     public void ForceScan()
@@ -133,7 +167,7 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
     public void StopFindingLoot()
     {
-        if (!IsScanRunning)
+        if (!IsScanRunning || _lootFinderCts.IsCancellationRequested)
         {
             return;
         }
@@ -143,7 +177,13 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
     public void EnqueuePriorityCorpse(string corpseProfileId)
     {
-        var deadPlayer = Singleton<GameWorld>.Instance.GetEverExistedPlayerByProfileId(corpseProfileId);
+        var world = Singleton<GameWorld>.Instance;
+        if (_disposed || world == null)
+        {
+            return;
+        }
+
+        var deadPlayer = world.GetEverExistedPlayerByProfileId(corpseProfileId);
         if (deadPlayer != null)
         {
             if (_log.DebugEnabled)
@@ -164,11 +204,29 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
     public void OnDestroy()
     {
+        Dispose();
+    }
+
+    private bool _disposed;
+
+    internal void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         StopFindingLoot();
         _lootFinderCts.Dispose();
+        _priorityLootableContainers.Clear();
+        _priorityCorpses.Clear();
 
         OnAirdropLandedPatch.OnAirdropLanded -= OnAirdropLanded;
-        _botOwner.BotPersonalStats.OnKillTarget -= OnKilledEnemyPlayer;
+        if (_botOwner != null)
+        {
+            _botOwner.BotPersonalStats.OnKillTarget -= OnKilledEnemyPlayer;
+        }
 
         if (_debugSpheres is not null)
         {
@@ -179,10 +237,11 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
         }
     }
 
-    private async Task FindLootAsync(int queue, CancellationToken token)
+    private async Task FindLootAsync(CancellationToken token)
     {
-        var poolLease = LootColliderPool.Get(out var colliders);
-        var seen = HashSetPool<InteractableObject>.Get();
+        using var poolLease = LootColliderPool.Get(out var nativeHits);
+        using var seenLease = HashSetPool<nint>.Get(out var seen);
+        Collider[] colliders = null;
         try
         {
             if (_botOwner == null)
@@ -202,25 +261,28 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
             var hits = Physics.OverlapSphereNonAlloc(
                 _botOwner.Position,
                 detectionRadius,
-                colliders,
+                nativeHits,
                 LootUtils.LootMask,
                 QueryTriggerInteraction.Ignore
             );
 
             await Task.Yield();
 
-            if (hits == 0)
+            token.ThrowIfCancellationRequested();
+
+            colliders = ArrayPool<Collider>.Shared.Rent(hits);
+            var count = 0;
+            for (var i = 0; i < hits; i++)
             {
-                if (_log.DebugEnabled)
+                if (nativeHits[i] is { } collider && collider != null)
                 {
-                    _log.LogDebug("No loot in range");
+                    colliders[count++] = collider;
                 }
-                return;
             }
 
             // Sort colliders by distance
             ColliderDistanceComparer.Instance.SetReferencePosition(_botOwner.Position);
-            Array.Sort(colliders, 0, hits, ColliderDistanceComparer.Instance);
+            Array.Sort(colliders, 0, count, ColliderDistanceComparer.Instance);
 
             if (_log.DebugEnabled)
             {
@@ -229,67 +291,82 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
             await Task.Yield();
 
+            token.ThrowIfCancellationRequested();
             const int maxRangeCalculations = 3;
             var rangeCalculations = 0;
 
+            var candidates = 0;
+            var navRejected = 0;
+            var sightRejected = 0;
+            var rangeRejected = 0;
+
             // Process sorted colliders
-            for (var i = 0; i < hits; i++)
+            for (var i = 0; i < count; i++)
             {
+                if (i != 0 && i % 16 == 0)
+                {
+                    await Task.Yield();
+                }
                 token.ThrowIfCancellationRequested();
 
                 var collider = colliders[i];
-
-                Item rootItem = null;
-                var lootType = LootType.None;
-
-                // Get InteractableObject once and check derived type
-                var interactableObject = collider.gameObject.GetComponentInParent<InteractableObject>();
-                if (interactableObject == null || !seen.Add(interactableObject))
+                if (collider == null)
                 {
-                    await Task.Yield();
-
                     continue;
                 }
 
-                if (_corpseLootingEnabled && interactableObject is Corpse corpse)
+                // Get InteractableObject once and check derived type
+                var interactableObject = collider.GetComponentInParent<InteractableObject>();
+                if (interactableObject == null || !seen.Add(interactableObject.Pointer))
                 {
-                    var player = collider.gameObject.GetComponentInParent<Player>(); // Corpse is a bot corpse and not a static "Dead scav"
-                    if (player != null && corpse.Item is InventoryEquipment equipment)
-                    {
-                        rootItem = equipment;
-                        lootType = LootType.Corpse;
-                    }
+                    continue;
                 }
-                else if (_containerLootingEnabled && interactableObject is LootableContainer container)
+
+                Item rootItem = null;
+                var lootType = LootType.None;
+                var lootItem = interactableObject as LootItem ?? interactableObject.TryCast<LootItem>();
+                if (lootItem != null)
                 {
-                    rootItem = container.ItemOwner.RootItem;
-                    if (container.isActiveAndEnabled && container.DoorState is not EDoorState.Locked)
+                    var corpse = lootItem as Corpse ?? lootItem.TryCast<Corpse>();
+                    if (corpse != null)
                     {
-                        lootType = LootType.Container;
+                        if (_corpseLootingEnabled && corpse.Item?.TryCast<InventoryEquipment>() is { } equipment &&
+                            collider.GetComponentInParent<Player>() != null)
+                        {
+                            interactableObject = corpse;
+                            rootItem = equipment;
+                            lootType = LootType.Corpse;
+                        }
                     }
-                }
-                else if (_itemLootingEnabled && interactableObject is LootItem lootItem && lootItem is not Corpse)
-                {
-                    rootItem = lootItem.Item;
-                    if (rootItem is not null && !rootItem.QuestItem)
+                    else if (_itemLootingEnabled && lootItem.Item is { QuestItem: false } item)
                     {
+                        interactableObject = lootItem;
+                        rootItem = item;
                         lootType = LootType.Item;
                     }
+                }
+                else if (_containerLootingEnabled &&
+                    (interactableObject as LootableContainer ?? interactableObject.TryCast<LootableContainer>()) is { } container &&
+                    container.isActiveAndEnabled && container.DoorState is not EDoorState.Locked &&
+                    container.ItemOwner?.RootItem is { } containerRoot)
+                {
+                    interactableObject = container;
+                    rootItem = containerRoot;
+                    lootType = LootType.Container;
                 }
 
                 if (lootType is LootType.None || rootItem is null)
                 {
-                    await Task.Yield();
-
                     continue;
                 }
+                candidates++;
 
                 // If object has been ignored, skip to the next object detected
                 var rootItemId = rootItem.Id;
-                if (_lootingBrain.IsLootIgnored(rootItemId) || ActiveLootCache.IsLootInUse(rootItemId, _botOwner))
+                if (_lootingBrain.IsLootIgnored(rootItemId) ||
+                    lootType == LootType.Item && _lootingBrain.IsLooseLootDeferred(rootItemId, rootItem) ||
+                    ActiveLootCache.IsLootInUse(rootItemId, _botOwner))
                 {
-                    await Task.Yield();
-
                     continue;
                 }
 
@@ -300,10 +377,9 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                 // Check if we can navigate to the interactable object
                 if (!GetDestination(center, out var destination))
                 {
+                    navRejected++;
                     // Ignore this loot since it's non-navigable
                     _lootingBrain.IgnoreLoot(rootItemId);
-
-                    await Task.Yield();
 
                     continue;
                 }
@@ -331,14 +407,14 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                 // Check if loot is in sight
                 if (!IsLootInSight(lootType, destination))
                 {
-                    await Task.Yield();
-
+                    sightRejected++;
                     continue;
                 }
 
                 // Check if loot is in range
                 if (!IsLootInRange(lootType, destination, out var dist))
                 {
+                    rangeRejected++;
                     // Found path to loot but not within range
                     if (dist != -1f && ++rangeCalculations >= maxRangeCalculations)
                     {
@@ -349,8 +425,6 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
                         break;
                     }
-                    await Task.Yield();
-
                     continue;
                 }
 
@@ -361,8 +435,6 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                     {
                         _log.LogError("Failed to cache and set active loot, bot owner is null or id already in the cache?");
                     }
-                    await Task.Yield();
-
                     continue;
                 }
 
@@ -372,43 +444,40 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
             if (_log.DebugEnabled)
             {
-                _log.LogDebug($"No loot in range, preventing looting for {LootingBots.NoLootCooldown.Value}s");
+                _log.LogDebug($"No target from {count} colliders and {candidates} loot candidates. Navigation rejected {navRejected}, sight rejected {sightRejected}, range rejected {rangeRejected}. Cooldown {LootingBots.NoLootCooldown.Value}s");
             }
             OverrideNextScanTime(Mathf.Max(LootingBots.NoLootCooldown.Value, LootingBots.LootScanInterval.Value));
         }
-        catch (OperationCanceledException)
-        {
-            if (_log.DebugEnabled)
-            {
-                _log.LogDebug("Loot scan interrupted");
-            }
-        }
-        catch (Exception e)
-        {
-            if (_log.ErrorEnabled)
-            {
-                _log.LogError("Exception while trying to scan for loot:");
-                _log.LogError(e.ToString());
-            }
-        }
         finally
         {
-            poolLease.Dispose();
-            HashSetPool<InteractableObject>.Release(seen);
-            ScanScheduler.Return(queue);
-            _lootingBrain.ForceBrainEnabled = false;
+            if (colliders is not null)
+            {
+                ArrayPool<Collider>.Shared.Return(colliders, clearArray: true);
+            }
         }
     }
 
-    private bool FindPrioritizedLoot(int ticket)
+    private bool FindPrioritizedLoot()
     {
         if (_containerLootingEnabled)
         {
-            for (var i = 0; i < _priorityLootableContainers.Count; i++)
+            var count = _priorityLootableContainers.Count;
+            for (var i = 0; i < count; i++)
             {
                 var lootableContainer = _priorityLootableContainers.Dequeue();
+                if (lootableContainer == null || !lootableContainer.isActiveAndEnabled || lootableContainer.DoorState == EDoorState.Locked)
+                {
+                    continue;
+                }
 
-                var position = lootableContainer.TrackableTransform.position;
+                var transform = lootableContainer.TrackableTransform;
+                var rootItemId = lootableContainer.GetRootItemId();
+                if (transform == null || _lootingBrain.IsLootIgnored(rootItemId))
+                {
+                    continue;
+                }
+
+                var position = transform.position;
                 if (!GetDestination(position, out var destination))
                 {
                     if (_log.DebugEnabled)
@@ -432,7 +501,6 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                 }
 
                 // Cache the loot and set active target
-                var rootItemId = lootableContainer.GetRootItemId();
                 if (!ActiveLootCache.CacheActiveLootId(rootItemId, _botOwner))
                 {
                     if (_log.ErrorEnabled)
@@ -449,17 +517,21 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                     _log.LogDebug($"Setting container [{lootableContainer.GetLootName()}] as active loot. Dist: {dist}");
                 }
 
-                ScanScheduler.Return(ticket);
-                _lootingBrain.ForceBrainEnabled = false;
                 return true;
             }
         }
 
         if (_corpseLootingEnabled)
         {
-            for (var i = 0; i < _priorityCorpses.Count; i++)
+            var count = _priorityCorpses.Count;
+            for (var i = 0; i < count; i++)
             {
                 var player = _priorityCorpses.Dequeue();
+                if (player == null)
+                {
+                    continue;
+                }
+
                 if (_log.DebugEnabled)
                 {
                     _log.LogDebug($"Trying to find prioritized corpse: {player.AIData?.BotOwner.Name()}");
@@ -494,7 +566,13 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                     continue;
                 }
 
-                var position = corpse.TrackableTransform.position;
+                var transform = corpse.TrackableTransform;
+                if (transform == null)
+                {
+                    continue;
+                }
+
+                var position = transform.position;
                 if (!GetDestination(position, out var destination))
                 {
                     if (_log.DebugEnabled)
@@ -536,8 +614,6 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
                     _log.LogDebug($"Setting Corpse [{corpse.GetLootName()}] as active loot. Dist: {dist}");
                 }
 
-                ScanScheduler.Return(ticket);
-                _lootingBrain.ForceBrainEnabled = false;
                 return true;
             }
         }
@@ -637,6 +713,11 @@ public class LootFinder(IntPtr pointer) : MonoBehaviour(pointer)
 
     private void OnAirdropLanded(LootableContainer airdrop)
     {
+        if (_disposed || airdrop == null)
+        {
+            return;
+        }
+
         if (_log.DebugEnabled)
         {
             _log.LogDebug($"Adding [{airdrop.GetLootName()}] to priority queue");
