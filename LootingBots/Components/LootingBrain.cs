@@ -326,7 +326,7 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
     }
 
     private readonly Stopwatch _lootTimer = new();
-    private readonly List<Item> _itemsToLoot = [with(13)];
+    private readonly List<Item> _itemsToLoot = new(13);
 
     /// <summary>
     /// Handles looting a corpse found on the map.
@@ -509,6 +509,8 @@ public class LootingBrain(IntPtr pointer) : MonoBehaviour(pointer)
         // Only ignore if looting was successful.
         CleanupLoot(lootingSuccessful);
 
+        // The game keeps the grenade it picked for the bot until told to look again
+        BotOwner.WeaponManager?.Grenades?.SetDirty();
         InventoryController.UpdateActiveWeapon();
         InventoryController.SetRootItemOwner(null);
         BotOwner.AIData.CalcPower();
